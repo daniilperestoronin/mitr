@@ -714,6 +714,39 @@ static SDL_Surface *render_glyph_surface(TTF_Font *font, uint32_t codepoint,
   return surface;
 }
 
+/* SDL_ttf expands text surfaces for ink outside the advance and line box.
+ * Restore that box before fitting terminal graphics to the cell, otherwise
+ * scaling the expanded surface introduces seams between adjacent strokes. */
+static void box_glyph_source(TTF_Font *font, uint32_t codepoint, bool italic,
+                             SDL_Rect *src) {
+  int min_x, max_y, advance;
+  if (codepoint < 0x2500 || codepoint > 0x259F) {
+    return;
+  }
+  int style = TTF_GetFontStyle(font);
+  if (italic) {
+    TTF_SetFontStyle(font, style | TTF_STYLE_ITALIC);
+  }
+  int result = TTF_GlyphMetrics32(font, codepoint, &min_x, nullptr, nullptr,
+                                  &max_y, &advance);
+  if (italic) {
+    TTF_SetFontStyle(font, style);
+  }
+  if (result != 0) {
+    return;
+  }
+  int left = mitr_max(0, -min_x);
+  int top = mitr_max(0, max_y - TTF_FontAscent(font));
+  int width = mitr_min(advance, src->w - left);
+  int height = mitr_min(TTF_FontHeight(font), src->h - top);
+  if (width > 0 && height > 0) {
+    src->x += left;
+    src->y += top;
+    src->w = width;
+    src->h = height;
+  }
+}
+
 SDL_Texture *font_manager_get_glyph(FontManager *fm, uint32_t codepoint,
                                     uint32_t fg_color, uint32_t bg_color,
                                     uint8_t attributes, SDL_Rect *out_src,
@@ -772,8 +805,9 @@ SDL_Texture *font_manager_get_glyph(FontManager *fm, uint32_t codepoint,
     return nullptr;
   }
 
-  gw = surface->w;
-  gh = surface->h;
+  box_glyph_source(font, codepoint, italic, &src_rect);
+  gw = src_rect.w;
+  gh = src_rect.h;
   SDL_FreeSurface(surface);
 
   glyph_cache_insert(fm, codepoint, fg_color, bold, italic, face, src_rect, gw,

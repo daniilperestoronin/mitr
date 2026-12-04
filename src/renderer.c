@@ -408,7 +408,7 @@ static size_t renderer_utf8_next(const char *s, uint32_t *cp) {
   return 1;
 }
 
-/* Center (or clip) a glyph dest-rect inside the logical-cell drawable box. */
+/* Center smaller glyphs and shrink oversized ones to the drawable cell. */
 static SDL_Rect renderer_glyph_dest(int cell_x, int cell_y, int pitch_w,
                                     int pitch_h, int gw, int gh) {
   int dw = (gw > 0) ? gw : pitch_w;
@@ -638,7 +638,11 @@ static void renderer_draw_row_glyphs(Renderer *r, const TermCell *row_cells,
       atlas = renderer_get_glyph(r, cell->codepoint, fg, bg, cell->attributes,
                                  &src, &gw, &gh);
       if (atlas) {
-        SDL_Rect dest = renderer_glyph_dest(x, y, cell_w, ch, gw, gh);
+        /* Box drawing and block elements must fill the logical cell, including
+         * any extra pixel introduced by HiDPI pitch rounding. */
+        SDL_Rect dest = (cell->codepoint >= 0x2500 && cell->codepoint <= 0x259F)
+                            ? (SDL_Rect){x, y, cell_w, ch}
+                            : renderer_glyph_dest(x, y, cell_w, ch, gw, gh);
         SDL_RenderCopy(r->renderer, atlas, &src, &dest);
       }
       renderer_draw_combining(r, row_cells, cols,

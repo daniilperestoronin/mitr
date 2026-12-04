@@ -307,6 +307,72 @@ static bool renderer_read_rgb(SDL_Renderer *sdl, int x, int y, uint8_t *red,
   return true;
 }
 
+/* Cell joins may retain fractional font coverage, but must not acquire gaps. */
+TEST(renderer_box_strokes_join_without_seams) {
+#if defined(__APPLE__)
+  const char *path = "/System/Library/Fonts/Menlo.ttc";
+#else
+  const char *path = "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf";
+#endif
+  ASSERT_TRUE(sdl_video_ready());
+  SDL_Window *window =
+      SDL_CreateWindow("box-test", 0, 0, 200, 200, SDL_WINDOW_HIDDEN);
+  ASSERT_NOT_NULL(window);
+  SDL_Renderer *sdl = SDL_CreateRenderer(window, -1, SDL_RENDERER_SOFTWARE);
+  ASSERT_NOT_NULL(sdl);
+  FontManager *fm = font_manager_init(nullptr, path, nullptr, 16, sdl);
+  ASSERT_NOT_NULL(fm);
+  Renderer *renderer = renderer_init(window, sdl, fm);
+  ASSERT_NOT_NULL(renderer);
+  TerminalBuffer *tb = terminal_buffer_init(4, 4);
+  ASSERT_NOT_NULL(tb);
+  terminal_buffer_set_cursor_visible(tb, false);
+  int cw, ch;
+  renderer_get_logical_cell_size(renderer, &cw, &ch);
+  bool continuous = true;
+  const uint32_t cps[] = {0x2500, 0x2502, 0x2588};
+  for (size_t i = 0; i < sizeof(cps) / sizeof(cps[0]); i++) {
+    for (size_t row = 0; row < 4; row++) {
+      for (size_t col = 0; col < 4; col++) {
+        TermCell *cell = terminal_buffer_get_cell(tb, row, col);
+        cell->codepoint = cps[i];
+        cell->width = 1;
+        cell->fg_color = RGB(255, 255, 255);
+        cell->bg_color = RGB(0, 0, 0);
+      }
+    }
+    renderer_render(renderer, tb, nullptr);
+    bool vertical = cps[i] == 0x2502;
+    int length = vertical ? 4 * ch : 4 * cw;
+    int breadth = vertical ? cw : ch;
+    int min_coverage = 255 * breadth;
+    int max_coverage = 0;
+    for (int along = 0; along < length; along++) {
+      int coverage = 0;
+      for (int across = 0; across < breadth; across++) {
+        uint8_t red, green, blue;
+        ASSERT_TRUE(renderer_read_rgb(sdl, vertical ? across : along,
+                                      vertical ? along : across, &red, &green,
+                                      &blue));
+        coverage += red;
+      }
+      min_coverage = mitr_min(min_coverage, coverage);
+      max_coverage = mitr_max(max_coverage, coverage);
+    }
+    /* The outline can end on a fractional pixel. Allow its antialiasing,
+     * while rejecting the almost-empty edge caused by shrinking overhangs. */
+    continuous =
+        continuous && max_coverage > 0 && min_coverage * 4 >= max_coverage * 3;
+  }
+  terminal_buffer_destroy(tb);
+  renderer_destroy(renderer);
+  font_manager_destroy(fm);
+  SDL_DestroyRenderer(sdl);
+  SDL_DestroyWindow(window);
+  SDL_Quit();
+  ASSERT_TRUE(continuous);
+}
+
 TEST(renderer_repaints_clean_rows_every_frame) {
   const uint32_t first_bg = RGB(255, 0, 0);
   const uint32_t second_bg = RGB(0, 0, 255);
@@ -612,6 +678,7 @@ TEST(renderer_bottom_remainder_uses_terminal_background) {
 void run_renderer_tests(void) {
   printf("\n" TERM_COLOR_YELLOW "=== Renderer Smoke Tests ===" TERM_COLOR_RESET
          "\n");
+  RUN_TEST(renderer_box_strokes_join_without_seams);
   RUN_TEST(renderer_smoke_init_destroy);
   RUN_TEST(renderer_put_render_clears_dirty);
   RUN_TEST(renderer_render_consumes_scroll_shift);
