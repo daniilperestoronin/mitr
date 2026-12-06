@@ -471,10 +471,27 @@ TEST(font_manager_watch_uses_system_fallback) {
   ASSERT_TRUE(box_ink >= 0);
   ASSERT_TRUE(drawn > box_ink);
 
+  int cell_w, cell_h;
+  font_manager_get_char_size(font_manager, &cell_w, &cell_h);
+  bool fits = true;
+  const uint8_t styles[] = {ATTR_NONE, ATTR_BOLD, ATTR_ITALIC,
+                            ATTR_BOLD | ATTR_ITALIC};
+  for (size_t i = 0; i < ARRAY_SIZE(styles); i++) {
+    /* Both cache misses and hits must return a complete, fitted symbol. */
+    for (int repeat = 0; repeat < 2; repeat++) {
+      atlas =
+          font_manager_get_glyph(font_manager, watch, COLOR_WHITE, COLOR_BLACK,
+                                 styles[i], &src, &glyph_w, &glyph_h);
+      ASSERT_NOT_NULL(atlas);
+      fits = fits && glyph_w <= cell_w && glyph_h <= cell_h;
+    }
+  }
+
   font_manager_destroy(font_manager);
   SDL_DestroyRenderer(sdl_renderer);
   SDL_DestroyWindow(window);
   SDL_Quit();
+  ASSERT_TRUE(fits);
 }
 
 #if defined(__APPLE__)

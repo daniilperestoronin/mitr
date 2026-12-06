@@ -9,6 +9,7 @@
 
 #include "font_manager.h"
 #include "font_resolver.h"
+#include "unicode.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -417,9 +418,8 @@ static bool atlas_create(FontManager *fm) {
  * Returns true on success and fills *out_src with the atlas region.
  */
 static bool atlas_add_glyph(FontManager *fm, SDL_Surface *surface,
+                            const SDL_Rect *source, int gw, int gh,
                             SDL_Rect *out_src) {
-  int gw = surface->w;
-  int gh = surface->h;
 
   /* Wrap to next row if this glyph doesn't fit horizontally */
   if (fm->atlas_next_x + gw > GLYPH_ATLAS_SIZE) {
@@ -448,7 +448,7 @@ static bool atlas_add_glyph(FontManager *fm, SDL_Surface *surface,
   SDL_Rect dst = {fm->atlas_next_x, fm->atlas_next_y, gw, gh};
 
   SDL_SetRenderTarget(fm->sdl_renderer, fm->atlas);
-  SDL_RenderCopy(fm->sdl_renderer, tmp, nullptr, &dst);
+  SDL_RenderCopy(fm->sdl_renderer, tmp, source, &dst);
   SDL_SetRenderTarget(fm->sdl_renderer, nullptr);
 
   SDL_DestroyTexture(tmp);
@@ -800,14 +800,22 @@ SDL_Texture *font_manager_get_glyph(FontManager *fm, uint32_t codepoint,
     return nullptr;
   }
 
-  if (!atlas_add_glyph(fm, surface, &src_rect)) {
+  SDL_Rect source = {0, 0, surface->w, surface->h};
+  box_glyph_source(font, codepoint, italic, &source);
+  gw = source.w;
+  gh = source.h;
+  /* Fallback faces have unrelated metrics. Fit their complete glyphs to
+   * the primary grid before caching; preserve primary bold/italic pixels. */
+  if (face != GLYPH_FACE_PRIMARY) {
+    int columns = mitr_max(1, unicode_wcwidth(codepoint));
+    gw = mitr_min(gw, fm->char_width * columns);
+    gh = mitr_min(gh, fm->char_height);
+  }
+  if (!atlas_add_glyph(fm, surface, &source, gw, gh, &src_rect)) {
     SDL_FreeSurface(surface);
     return nullptr;
   }
 
-  box_glyph_source(font, codepoint, italic, &src_rect);
-  gw = src_rect.w;
-  gh = src_rect.h;
   SDL_FreeSurface(surface);
 
   glyph_cache_insert(fm, codepoint, fg_color, bold, italic, face, src_rect, gw,
