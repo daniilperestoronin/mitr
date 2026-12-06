@@ -169,9 +169,11 @@ Any partial row below the grid keeps the configured background color.
 The grid and input use window coordinates. Fonts load at the configured
 size multiplied by drawable/window scale. Drawing uses the drawable pitch
 of each logical cell, rather than raw font metrics: a 19-pixel glyph at
-scale 2 gives a 10-unit logical cell and a 20-pixel drawing pitch. Glyphs
-are clipped or centered in that box. Mouse mapping and the search bar use
-the same cell dimensions.
+scale 2 gives a 10-unit logical cell and a 20-pixel drawing pitch. Text glyphs
+are centered when smaller and cropped when larger than that box, without
+rescaling their rasterized strokes. Box drawing and block elements are
+scaled to fill the cell so adjacent strokes join. Mouse mapping and the search
+bar use the same cell dimensions.
 
 ### Glyph cache and fallback
 

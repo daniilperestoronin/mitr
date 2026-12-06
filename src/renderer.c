@@ -408,23 +408,15 @@ static size_t renderer_utf8_next(const char *s, uint32_t *cp) {
   return 1;
 }
 
-/* Center smaller glyphs and shrink oversized ones to the drawable cell. */
+/* Preserve rasterized stroke widths: crop overhangs instead of resampling
+ * text to the cell width. Synthetic bold and italic can exceed the advance. */
 static SDL_Rect renderer_glyph_dest(int cell_x, int cell_y, int pitch_w,
-                                    int pitch_h, int gw, int gh) {
-  int dw = (gw > 0) ? gw : pitch_w;
-  int dh = (gh > 0) ? gh : pitch_h;
-  int ox;
-  int oy;
-
-  if (dw > pitch_w) {
-    dw = pitch_w;
-  }
-  if (dh > pitch_h) {
-    dh = pitch_h;
-  }
-  ox = (pitch_w - dw) / 2;
-  oy = (pitch_h - dh) / 2;
-  return (SDL_Rect){cell_x + ox, cell_y + oy, dw, dh};
+                                    int pitch_h, SDL_Rect *src) {
+  src->w = mitr_min(src->w, pitch_w);
+  src->h = mitr_min(src->h, pitch_h);
+  int ox = (pitch_w - src->w) / 2;
+  int oy = (pitch_h - src->h) / 2;
+  return (SDL_Rect){cell_x + ox, cell_y + oy, src->w, src->h};
 }
 
 /* One-line query bar at the bottom of the window (search overlay). */
@@ -474,7 +466,7 @@ static void renderer_draw_search_prompt(Renderer *r) {
       }
       atlas = renderer_get_glyph(r, cp, fg, bg, ATTR_NONE, &src, &gw, &gh);
       if (atlas) {
-        SDL_Rect dest = renderer_glyph_dest(x, y, pitch_w, pitch_h, gw, gh);
+        SDL_Rect dest = renderer_glyph_dest(x, y, pitch_w, pitch_h, &src);
         SDL_RenderCopy(r->renderer, atlas, &src, &dest);
       }
       x += pitch_w;
@@ -593,7 +585,7 @@ static void renderer_draw_combining(Renderer *r, const TermCell *row_cells,
       atlas = renderer_get_glyph(r, comb->codepoint, c_fg, c_bg,
                                  comb->attributes, &src, &gw, &gh);
       if (atlas) {
-        SDL_Rect dest = renderer_glyph_dest(x, y, pitch_w, pitch_h, gw, gh);
+        SDL_Rect dest = renderer_glyph_dest(x, y, pitch_w, pitch_h, &src);
         SDL_RenderCopy(r->renderer, atlas, &src, &dest);
       }
     }
@@ -642,7 +634,7 @@ static void renderer_draw_row_glyphs(Renderer *r, const TermCell *row_cells,
          * any extra pixel introduced by HiDPI pitch rounding. */
         SDL_Rect dest = (cell->codepoint >= 0x2500 && cell->codepoint <= 0x259F)
                             ? (SDL_Rect){x, y, cell_w, ch}
-                            : renderer_glyph_dest(x, y, cell_w, ch, gw, gh);
+                            : renderer_glyph_dest(x, y, cell_w, ch, &src);
         SDL_RenderCopy(r->renderer, atlas, &src, &dest);
       }
       renderer_draw_combining(r, row_cells, cols,

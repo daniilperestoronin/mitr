@@ -307,6 +307,80 @@ static bool renderer_read_rgb(SDL_Renderer *sdl, int x, int y, uint8_t *red,
   return true;
 }
 
+/* Text must keep the rasterizer's stroke widths when it exceeds a cell. */
+TEST(renderer_bold_preserves_raster_pixels) {
+#if defined(__APPLE__)
+  const char *path = "/System/Library/Fonts/Menlo.ttc";
+#else
+  const char *path = "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf";
+#endif
+  ASSERT_TRUE(sdl_video_ready());
+  SDL_Window *window =
+      SDL_CreateWindow("bold-test", 0, 0, 320, 200, SDL_WINDOW_HIDDEN);
+  ASSERT_NOT_NULL(window);
+  SDL_Renderer *sdl = SDL_CreateRenderer(window, -1, SDL_RENDERER_SOFTWARE);
+  ASSERT_NOT_NULL(sdl);
+  FontManager *fm = font_manager_init(nullptr, path, nullptr, 16, sdl);
+  ASSERT_NOT_NULL(fm);
+  Renderer *renderer = renderer_init(window, sdl, fm);
+  ASSERT_NOT_NULL(renderer);
+  TerminalBuffer *tb = terminal_buffer_init(1, 1);
+  ASSERT_NOT_NULL(tb);
+  terminal_buffer_set_cursor_visible(tb, false);
+  int cw, ch;
+  renderer_get_logical_cell_size(renderer, &cw, &ch);
+  TermCell *cell = terminal_buffer_get_cell(tb, 0, 0);
+  cell->fg_color = COLOR_WHITE;
+  cell->bg_color = COLOR_BLACK;
+  bool identical = true;
+  bool oversized = false;
+  const char *letters = "projects/dotfilesMWi";
+  for (int style = 0; style < 2; style++) {
+    cell->attributes = ATTR_BOLD | (style ? ATTR_ITALIC : 0);
+    for (const char *p = letters; *p; p++) {
+      cell->codepoint = (uint32_t)(unsigned char)*p;
+      SDL_Rect src;
+      int gw, gh;
+      SDL_Texture *atlas =
+          font_manager_get_glyph(fm, cell->codepoint, COLOR_WHITE, COLOR_BLACK,
+                                 cell->attributes, &src, &gw, &gh);
+      ASSERT_NOT_NULL(atlas);
+      oversized = oversized || gw > cw;
+      renderer_render(renderer, tb, nullptr);
+      /* Reference: copy the original pixels into a cell-sized source crop. */
+      src.w = mitr_min(src.w, cw);
+      src.h = mitr_min(src.h, ch);
+      SDL_Rect dest = {cw * 2 + (cw - src.w) / 2, (ch - src.h) / 2, src.w,
+                       src.h};
+      SDL_Rect bg = {cw * 2, 0, cw, ch};
+      SDL_SetRenderDrawColor(sdl, 0, 0, 0, 255);
+      SDL_RenderFillRect(sdl, &bg);
+      ASSERT_EQ(SDL_RenderCopy(sdl, atlas, &src, &dest), 0);
+      for (int y = 0; y < ch; y++) {
+        for (int x = 0; x < cw; x++) {
+          uint8_t r, g, b, expected_r, expected_g, expected_b;
+          ASSERT_TRUE(renderer_read_rgb(sdl, x, y, &r, &g, &b));
+          ASSERT_TRUE(renderer_read_rgb(sdl, x + cw * 2, y, &expected_r,
+                                        &expected_g, &expected_b));
+          /* Software blending into a target texture versus the window can
+           * differ by one intensity step due to integer rounding. */
+          identical = identical && abs((int)r - expected_r) <= 1 &&
+                      abs((int)g - expected_g) <= 1 &&
+                      abs((int)b - expected_b) <= 1;
+        }
+      }
+    }
+  }
+  terminal_buffer_destroy(tb);
+  renderer_destroy(renderer);
+  font_manager_destroy(fm);
+  SDL_DestroyRenderer(sdl);
+  SDL_DestroyWindow(window);
+  SDL_Quit();
+  ASSERT_TRUE(oversized);
+  ASSERT_TRUE(identical);
+}
+
 /* Cell joins may retain fractional font coverage, but must not acquire gaps. */
 TEST(renderer_box_strokes_join_without_seams) {
 #if defined(__APPLE__)
@@ -678,6 +752,7 @@ TEST(renderer_bottom_remainder_uses_terminal_background) {
 void run_renderer_tests(void) {
   printf("\n" TERM_COLOR_YELLOW "=== Renderer Smoke Tests ===" TERM_COLOR_RESET
          "\n");
+  RUN_TEST(renderer_bold_preserves_raster_pixels);
   RUN_TEST(renderer_box_strokes_join_without_seams);
   RUN_TEST(renderer_smoke_init_destroy);
   RUN_TEST(renderer_put_render_clears_dirty);
