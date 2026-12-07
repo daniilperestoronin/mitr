@@ -398,6 +398,141 @@ static int atlas_center_opaque(SDL_Renderer *renderer, SDL_Texture *atlas,
   return count;
 }
 
+/* Compare alpha coverage with a filtered reference, not just its dimensions.
+ * Nearest-neighbor reduction can omit entire strokes of a small symbol. */
+static bool atlas_matches_filtered_glyph(SDL_Renderer *renderer,
+                                         SDL_Texture *atlas, SDL_Rect src,
+                                         SDL_Surface *raw) {
+  uint32_t actual[64 * 64];
+  uint32_t expected[64 * 64];
+  if (src.w < 1 || src.h < 1 || src.w > 64 || src.h > 64) {
+    return false;
+  }
+  SDL_Texture *input = SDL_CreateTextureFromSurface(renderer, raw);
+  SDL_Texture *target =
+      SDL_CreateTexture(renderer, SDL_PIXELFORMAT_RGBA8888,
+                        SDL_TEXTUREACCESS_TARGET, src.w, src.h);
+  bool valid = input && target;
+  if (valid) {
+    valid =
+        SDL_SetTextureBlendMode(input, SDL_BLENDMODE_NONE) == 0 &&
+        SDL_SetTextureScaleMode(input, SDL_ScaleModeLinear) == 0 &&
+        SDL_SetRenderTarget(renderer, target) == 0 &&
+        SDL_RenderCopy(renderer, input, nullptr, nullptr) == 0 &&
+        SDL_RenderReadPixels(renderer, nullptr, SDL_PIXELFORMAT_RGBA8888,
+                             expected, src.w * (int)sizeof(uint32_t)) == 0 &&
+        SDL_SetRenderTarget(renderer, atlas) == 0 &&
+        SDL_RenderReadPixels(renderer, &src, SDL_PIXELFORMAT_RGBA8888, actual,
+                             src.w * (int)sizeof(uint32_t)) == 0;
+  }
+  SDL_SetRenderTarget(renderer, nullptr);
+  SDL_DestroyTexture(target);
+  SDL_DestroyTexture(input);
+  if (!valid) {
+    return false;
+  }
+  for (int i = 0; i < src.w * src.h; i++) {
+    if (abs((int)(actual[i] & 255u) - (int)(expected[i] & 255u)) > 1) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/* Compare to the unscaled face, allowing at most one pixel of rounding.
+ * Merely fitting inside the cell does not establish that the shape survives. */
+static bool fallback_preserves_aspect(SDL_Renderer *renderer, FontManager *fm,
+                                      TTF_Font *reference, uint32_t cp,
+                                      uint8_t attributes) {
+  char utf8[5];
+  int style = TTF_STYLE_NORMAL;
+  if (attributes & ATTR_BOLD) {
+    style |= TTF_STYLE_BOLD;
+  }
+  if (attributes & ATTR_ITALIC) {
+    style |= TTF_STYLE_ITALIC;
+  }
+  TTF_SetFontStyle(reference, style);
+  test_utf8(cp, utf8);
+  SDL_Surface *raw =
+      TTF_RenderUTF8_Blended(reference, utf8, (SDL_Color){255, 255, 255, 255});
+  if (!raw) {
+    return false;
+  }
+  int cw, ch;
+  font_manager_get_char_size(fm, &cw, &ch);
+  bool valid = true;
+  for (int repeat = 0; repeat < 3; repeat++) {
+    SDL_Rect src;
+    int w, h;
+    SDL_Texture *atlas = font_manager_get_glyph(
+        fm, cp, COLOR_WHITE, COLOR_BLACK, attributes, &src, &w, &h);
+    if (!atlas) {
+      valid = false;
+      break;
+    }
+    valid = valid && w > 0 && h > 0 && w <= cw && h <= ch && w <= raw->w &&
+            h <= raw->h &&
+            abs(w * raw->h - h * raw->w) <= mitr_max(raw->w, raw->h);
+    valid = atlas_matches_filtered_glyph(renderer, atlas, src, raw) && valid;
+    /* Exercise a cache hit, then regeneration after clearing the atlas. */
+    if (repeat == 1) {
+      font_manager_clear_cache(fm);
+    }
+  }
+  SDL_FreeSurface(raw);
+  return valid;
+}
+
+TEST(font_manager_watch_preserves_aspect) {
+#if defined(__APPLE__)
+  const char *primary = "/System/Library/Fonts/Menlo.ttc";
+#else
+  const char *primary = "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf";
+#endif
+  const char *candidates[] = {
+      "/System/Library/Fonts/Apple Symbols.ttf",
+      "/usr/share/fonts/truetype/noto/NotoSansSymbols2-Regular.ttf",
+      "/usr/share/fonts/noto/NotoSansSymbols2-Regular.ttf",
+      "/usr/share/fonts/truetype/freefont/FreeSerif.ttf",
+  };
+  const char *fallback = nullptr;
+  for (size_t i = 0; i < ARRAY_SIZE(candidates); i++) {
+    if (font_file_readable(candidates[i])) {
+      fallback = candidates[i];
+      break;
+    }
+  }
+  ASSERT_NOT_NULL(fallback);
+  ASSERT_TRUE(sdl_video_ready());
+  SDL_Window *window =
+      SDL_CreateWindow("aspect-test", 0, 0, 320, 200, SDL_WINDOW_HIDDEN);
+  ASSERT_NOT_NULL(window);
+  SDL_Renderer *sdl = SDL_CreateRenderer(window, -1, SDL_RENDERER_SOFTWARE);
+  ASSERT_NOT_NULL(sdl);
+  bool valid = true;
+  const uint8_t styles[] = {ATTR_NONE, ATTR_BOLD, ATTR_ITALIC,
+                            ATTR_BOLD | ATTR_ITALIC};
+  for (int size = 16; size <= 32; size += 16) {
+    FontManager *fm = font_manager_init(nullptr, primary, fallback, size, sdl);
+    ASSERT_NOT_NULL(fm);
+    TTF_Font *reference = TTF_OpenFont(fallback, size);
+    ASSERT_NOT_NULL(reference);
+    ASSERT_TRUE(TTF_GlyphIsProvided32(reference, 0x231A) != 0);
+    for (size_t i = 0; i < ARRAY_SIZE(styles); i++) {
+      valid =
+          fallback_preserves_aspect(sdl, fm, reference, 0x231A, styles[i]) &&
+          valid;
+    }
+    TTF_CloseFont(reference);
+    font_manager_destroy(fm);
+  }
+  SDL_DestroyRenderer(sdl);
+  SDL_DestroyWindow(window);
+  SDL_Quit();
+  ASSERT_TRUE(valid);
+}
+
 TEST(font_manager_watch_uses_system_fallback) {
   const int size = 32;
   const uint32_t watch = 0x231A;
@@ -590,6 +725,7 @@ void run_font_manager_tests(void) {
   RUN_TEST(font_manager_missing_fallback_does_not_crash);
   RUN_TEST(font_manager_fallback_rasterizes_missing_glyph);
   RUN_TEST(font_manager_watch_uses_system_fallback);
+  RUN_TEST(font_manager_watch_preserves_aspect);
 #if defined(__APPLE__)
   RUN_TEST(font_manager_watch_uses_symbol_face);
 #endif

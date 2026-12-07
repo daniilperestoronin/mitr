@@ -169,12 +169,16 @@ Any partial row below the grid keeps the configured background color.
 The grid and input use window coordinates. Fonts load at the configured
 size multiplied by drawable/window scale. Drawing uses the drawable pitch
 of each logical cell, rather than raw font metrics: a 19-pixel glyph at
-scale 2 gives a 10-unit logical cell and a 20-pixel drawing pitch. Primary-font text glyphs
-are centered when smaller and cropped when larger than that box, without
-rescaling their rasterized strokes. Fallback glyphs are fitted in full to the
-primary grid before atlas upload, using the codepoint’s Unicode cell width. Box drawing and block elements are
-scaled to fill the cell so adjacent strokes join. Mouse mapping and the search
-bar use the same cell dimensions.
+scale 2 gives a 10-unit logical cell and a 20-pixel drawing pitch. Primary-font
+text glyphs are centered when smaller and cropped when larger than that box,
+without rescaling their rasterized strokes. Fallback glyphs are fitted in full
+to the primary grid before atlas upload, using the codepoint's Unicode cell
+width. They shrink uniformly on both axes only when needed, preserving their
+aspect ratio with pixel rounding, and are centered in the cell. Resized glyphs
+use linear filtering during upload to preserve antialiased strokes instead of
+discarding pixels. Filtering is local to the upload texture, so atlas entries
+cannot bleed into each other. Box drawing and block elements are scaled to fill the cell so adjacent strokes join.
+Mouse mapping and the search bar use the same cell dimensions.
 
 ### Glyph cache and fallback
 

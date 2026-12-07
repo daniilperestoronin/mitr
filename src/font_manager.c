@@ -444,6 +444,13 @@ static bool atlas_add_glyph(FontManager *fm, SDL_Surface *surface,
   }
 
   SDL_SetTextureBlendMode(tmp, SDL_BLENDMODE_NONE);
+  /* Filter only the upload of resized glyphs. Nearest sampling can discard
+   * thin strokes; filtering the atlas itself would bleed adjacent entries. */
+  if ((source->w != gw || source->h != gh) &&
+      SDL_SetTextureScaleMode(tmp, SDL_ScaleModeLinear) != 0) {
+    SDL_DestroyTexture(tmp);
+    return false;
+  }
 
   SDL_Rect dst = {fm->atlas_next_x, fm->atlas_next_y, gw, gh};
 
@@ -747,6 +754,31 @@ static void box_glyph_source(TTF_Font *font, uint32_t codepoint, bool italic,
   }
 }
 
+/* Use one scale for both axes so fallback symbols retain their shape.
+ * Grid graphics are deliberately stretched by the renderer to join cells. */
+static void fit_fallback_glyph(const FontManager *fm, uint32_t codepoint,
+                               int *width, int *height) {
+  int max_width = fm->char_width * mitr_max(1, unicode_wcwidth(codepoint));
+  int max_height = fm->char_height;
+  if (codepoint >= 0x2500 && codepoint <= 0x259F) {
+    *width = mitr_min(*width, max_width);
+    *height = mitr_min(*height, max_height);
+    return;
+  }
+  if (*width <= max_width && *height <= max_height) {
+    return;
+  }
+  if ((int64_t)max_width * *height <= (int64_t)max_height * *width) {
+    *height = mitr_max(
+        1, (int)(((int64_t)*height * max_width + *width / 2) / *width));
+    *width = max_width;
+  } else {
+    *width = mitr_max(
+        1, (int)(((int64_t)*width * max_height + *height / 2) / *height));
+    *height = max_height;
+  }
+}
+
 SDL_Texture *font_manager_get_glyph(FontManager *fm, uint32_t codepoint,
                                     uint32_t fg_color, uint32_t bg_color,
                                     uint8_t attributes, SDL_Rect *out_src,
@@ -807,9 +839,7 @@ SDL_Texture *font_manager_get_glyph(FontManager *fm, uint32_t codepoint,
   /* Fallback faces have unrelated metrics. Fit their complete glyphs to
    * the primary grid before caching; preserve primary bold/italic pixels. */
   if (face != GLYPH_FACE_PRIMARY) {
-    int columns = mitr_max(1, unicode_wcwidth(codepoint));
-    gw = mitr_min(gw, fm->char_width * columns);
-    gh = mitr_min(gh, fm->char_height);
+    fit_fallback_glyph(fm, codepoint, &gw, &gh);
   }
   if (!atlas_add_glyph(fm, surface, &source, gw, gh, &src_rect)) {
     SDL_FreeSurface(surface);
