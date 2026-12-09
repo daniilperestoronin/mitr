@@ -208,13 +208,15 @@ The parent opens a nonblocking, close-on-exec master PTY and grants/unlocks
 its slave. The child creates a session, opens the controlling slave, sets
 terminal attributes and size, connects standard streams, then calls `execve`.
 
-The child environment contains `TERM`, `LANG`, `LC_ALL`, `LC_CTYPE`, `PATH`,
-`HOME`, `USER`, and `SHELL`, plus `SSH_AUTH_SOCK` and `DISPLAY` when set.
-It also sets `COLORTERM=truecolor` and an empty `PROMPT_EOL_MARK`.
-Other parent variables are not passed through. Shell choice, login mode,
-and working directory behavior are described in [README.md](README.md#use).
-The locale variables all use the parent's `LANG` when it contains `UTF-8`,
-otherwise `en_US.UTF-8`.
+Before forking, mitr builds a private copy of the inherited environment with
+terminal overrides and activation-token removal described in [README.md](README.md#use).
+This leaves the parent's environment unchanged and avoids environment allocation
+in the child. Values are copied without fixed-size buffers. Missing `PATH` uses
+`/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin`, `HOME` uses `/tmp`, `USER` uses
+`user`, `SHELL` uses the validated shell path, and `LANG` uses `en_US.UTF-8`.
+Existing values, including empty values and `LC_*` overrides, are preserved.
+Shell choice, login mode, and working directory behavior are described in
+[README.md](README.md#use).
 
 `pty_manager_read` polls for up to 10 ms; `pty_manager_read_available` reads
 without waiting. Writes use a bounded 256 KiB queue and may accept only part

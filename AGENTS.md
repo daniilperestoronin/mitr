@@ -184,7 +184,7 @@ Keep TRACE and DEBUG out of the parser feed loop and per-cell drawing.
 Preserve existing naming, ownership, and error codes. Prefer fixing the
 parser or buffer over adding a renderer workaround. Treat PTY output as
 untrusted: protect CSI parameters, OSC buffers, and cell indexes. Do not
-weaken the shell-path checks or environment whitelist described in
+weaken the shell-path checks described in
 [ARCHITECTURE.md](ARCHITECTURE.md#pty-and-shell). Never execute a shell
 before `pty_manager_shell_path_valid` succeeds.
 

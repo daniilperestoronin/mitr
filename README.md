@@ -81,8 +81,12 @@ Remove an installation with `make uninstall`, using the same `PREFIX` and
 On macOS, mitr starts a login shell. For zsh, this loads `/etc/zprofile` and
 `~/.zprofile`. A launch with working directory `/` (usually Finder or Dock)
 starts the shell in `$HOME`; launches from another directory keep it.
-Linux does not force login-shell mode. The shell receives a limited set of
-[environment variables](ARCHITECTURE.md#pty-and-shell).
+Linux does not force login-shell mode. The shell inherits mitr's environment,
+including desktop-session variables, application settings, and locale overrides.
+mitr sets `TERM` from `terminal.term`, `COLORTERM=truecolor`, and an empty
+`PROMPT_EOL_MARK`. It removes the one-time window activation variables
+`XDG_ACTIVATION_TOKEN` and `DESKTOP_STARTUP_ID`. Missing `PATH`, `HOME`, `USER`,
+`SHELL`, and `LANG` receive [fallback values](ARCHITECTURE.md#pty-and-shell).
 
 Logs go to stderr. mitr does not prevent the screensaver or system sleep.
 

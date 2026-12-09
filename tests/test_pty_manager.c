@@ -367,13 +367,15 @@ static bool pty_read_until_token(PtyManager *pty, char *buf, size_t buf_size,
   return buffer_has_token(buf, token);
 }
 
-/* Empty HOME so a login shell does not source the user's profile. */
+/* Isolate shell startup from the user's HOME and ENV files. */
 struct PtyLaunchGuard {
   char home[PATH_MAX];
   char cwd[PATH_MAX];
   char temp_home[PATH_MAX];
+  char *env;
   bool have_home;
   bool cwd_changed;
+  bool env_cleared;
 };
 
 static bool pty_launch_guard_begin(struct PtyLaunchGuard *g, bool at_root) {
@@ -403,6 +405,18 @@ static bool pty_launch_guard_begin(struct PtyLaunchGuard *g, bool at_root) {
     }
     g->cwd_changed = true;
   }
+  const char *env = getenv("ENV");
+  if (env) {
+    g->env = checked_malloc(strlen(env) + 1);
+    if (!g->env) {
+      return false;
+    }
+    memcpy(g->env, env, strlen(env) + 1);
+  }
+  if (unsetenv("ENV") != 0) {
+    return false;
+  }
+  g->env_cleared = true;
   return true;
 }
 
@@ -417,6 +431,15 @@ static void pty_launch_guard_restore_parent(struct PtyLaunchGuard *g) {
   } else {
     unsetenv("HOME");
   }
+  if (g->env_cleared) {
+    if (g->env) {
+      (void)setenv("ENV", g->env, 1);
+    } else {
+      unsetenv("ENV");
+    }
+    g->env_cleared = false;
+  }
+  SAFE_FREE(g->env);
 }
 
 /* After the child has observed HOME. rmdir of its cwd is fine. */
@@ -474,6 +497,85 @@ static bool pty_read_until_substr(PtyManager *pty, char *buf, size_t buf_size,
     }
   }
   return strstr(buf, needle) != nullptr;
+}
+
+/* Verify values through the shell, without matching the echoed command. */
+static bool pty_environment_matches(const char *name, const char *value,
+                                    const char *expected, const char *term) {
+  const char *old = getenv(name);
+  char *saved = old ? strdup(old) : nullptr;
+  if (old && !saved) {
+    return false;
+  }
+  struct PtyLaunchGuard guard;
+  bool ready = pty_launch_guard_begin(&guard, false);
+  ready = ready && (value ? setenv(name, value, 1) : unsetenv(name)) == 0;
+  PtyManager *pty = ready ? pty_manager_init(24, 80, "/bin/sh", term) : nullptr;
+  const char *parent_value = getenv(name);
+  bool unchanged = value ? parent_value && strcmp(parent_value, value) == 0
+                         : parent_value == nullptr;
+  if (saved) {
+    (void)setenv(name, saved, 1);
+  } else {
+    (void)unsetenv(name);
+  }
+  free(saved);
+  pty_launch_guard_restore_parent(&guard);
+
+  char command[256];
+  snprintf(command, sizeof(command),
+           "printf 'E%%s=%%s\\n' NV \"${%s-unset}\"\n", name);
+  char token[8192];
+  snprintf(token, sizeof(token), "ENV=%s", expected);
+  char output[16384];
+  bool found = pty &&
+               pty_manager_write_all(pty, command, strlen(command)) > 0 &&
+               pty_read_until_token(pty, output, sizeof(output), token);
+  pty_manager_destroy(pty);
+  pty_launch_guard_remove_temp(&guard);
+  return ready && unchanged && found;
+}
+
+TEST(pty_manager_inherits_session_environment) {
+  const char *names[] = {"XDG_RUNTIME_DIR",     "DBUS_SESSION_BUS_ADDRESS",
+                         "WAYLAND_DISPLAY",     "XAUTHORITY",
+                         "XDG_DATA_DIRS",       "GDK_PIXBUF_MODULE_FILE",
+                         "MITR_TEST_CUSTOM_ENV"};
+  for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+    ASSERT_TRUE(pty_environment_matches(names[i], "value with spaces=kept",
+                                        "value with spaces=kept", nullptr));
+  }
+  ASSERT_TRUE(pty_environment_matches("MITR_TEST_CUSTOM_ENV", "", "", nullptr));
+  ASSERT_TRUE(pty_environment_matches("MITR_TEST_CUSTOM_ENV", nullptr, "unset",
+                                      nullptr));
+  char long_value[4096];
+  memset(long_value, 'x', sizeof(long_value) - 1);
+  long_value[sizeof(long_value) - 1] = '\0';
+  ASSERT_TRUE(pty_environment_matches("MITR_TEST_CUSTOM_ENV", long_value,
+                                      long_value, nullptr));
+}
+
+TEST(pty_manager_sets_terminal_environment) {
+  ASSERT_TRUE(
+      pty_environment_matches("TERM", "parent-term", "mitr-test", "mitr-test"));
+  ASSERT_TRUE(pty_environment_matches("TERM", "parent-term", "xterm-256color",
+                                      nullptr));
+  ASSERT_TRUE(pty_environment_matches("COLORTERM", "parent-color", "truecolor",
+                                      nullptr));
+  ASSERT_TRUE(
+      pty_environment_matches("PROMPT_EOL_MARK", "parent-mark", "", nullptr));
+  ASSERT_TRUE(pty_environment_matches("XDG_ACTIVATION_TOKEN", "parent-token",
+                                      "unset", nullptr));
+  ASSERT_TRUE(pty_environment_matches("DESKTOP_STARTUP_ID", "parent-id",
+                                      "unset", nullptr));
+}
+
+TEST(pty_manager_preserves_locale_environment) {
+  ASSERT_TRUE(pty_environment_matches("LANG", "C", "C", nullptr));
+  ASSERT_TRUE(pty_environment_matches("LC_ALL", "C", "C", nullptr));
+  ASSERT_TRUE(pty_environment_matches("LC_CTYPE", "C", "C", nullptr));
+  ASSERT_TRUE(pty_environment_matches("LANG", nullptr, "en_US.UTF-8", nullptr));
+  ASSERT_TRUE(pty_environment_matches("LC_ALL", nullptr, "unset", nullptr));
 }
 
 TEST(pty_manager_argv0_marks_login_shell_on_macos) {
@@ -603,6 +705,9 @@ TEST(pty_manager_handles_exit_command) {
 void run_pty_manager_tests(void) {
   printf("\n" TERM_COLOR_YELLOW "=== PTY Manager Tests ===" TERM_COLOR_RESET
          "\n");
+  RUN_TEST_TIMEOUT(pty_manager_inherits_session_environment, 40);
+  RUN_TEST_TIMEOUT(pty_manager_sets_terminal_environment, 25);
+  RUN_TEST_TIMEOUT(pty_manager_preserves_locale_environment, 20);
   RUN_TEST(pty_manager_init_creates_pty);
   RUN_TEST(pty_manager_destroy_handles_null);
   RUN_TEST(pty_manager_init_with_custom_shell);

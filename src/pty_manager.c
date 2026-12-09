@@ -339,6 +339,97 @@ static void pty_manager_free(PtyManager *pty) {
   free(pty);
 }
 
+extern char **environ;
+
+static void shell_environment_destroy(char **envp) {
+  if (!envp) {
+    return;
+  }
+  for (size_t i = 0; envp[i]; i++) {
+    free(envp[i]);
+  }
+  free(envp);
+}
+
+static bool shell_environment_replaced(const char *entry) {
+  const char *names[] = {"TERM=", "COLORTERM=", "PROMPT_EOL_MARK=",
+                         "XDG_ACTIVATION_TOKEN=", "DESKTOP_STARTUP_ID="};
+  for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+    if (strncmp(entry, names[i], strlen(names[i])) == 0) {
+      return true;
+    }
+  }
+  return false;
+}
+
+static char *shell_environment_entry(const char *prefix, const char *value) {
+  size_t prefix_len = strlen(prefix);
+  size_t value_len = strlen(value);
+  if (value_len > SIZE_MAX - prefix_len - 1) {
+    return nullptr;
+  }
+  char *entry = checked_malloc(prefix_len + value_len + 1);
+  if (entry) {
+    memcpy(entry, prefix, prefix_len);
+    memcpy(entry + prefix_len, value, value_len + 1);
+  }
+  return entry;
+}
+
+/* Build a private snapshot before fork; never mutate the parent's environment.
+ */
+static char **shell_environment_init(const char *shell, const char *term) {
+  const struct {
+    const char *name;
+    const char *prefix;
+    const char *value;
+  } additions[] = {
+      {nullptr, "TERM=", term},
+      {nullptr, "COLORTERM=", "truecolor"},
+      {nullptr, "PROMPT_EOL_MARK=", ""},
+      {"PATH", "PATH=", "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"},
+      {"HOME", "HOME=", "/tmp"},
+      {"USER", "USER=", "user"},
+      {"SHELL", "SHELL=", shell},
+      {"LANG", "LANG=", "en_US.UTF-8"},
+  };
+  size_t count = 0;
+  while (environ[count]) {
+    count++;
+  }
+  size_t extra = sizeof(additions) / sizeof(additions[0]);
+  if (count > SIZE_MAX - extra - 1) {
+    return nullptr;
+  }
+  char **envp = checked_calloc(count + extra + 1, sizeof(*envp));
+  if (!envp) {
+    return nullptr;
+  }
+  size_t used = 0;
+  for (size_t i = 0; i < count; i++) {
+    if (shell_environment_replaced(environ[i])) {
+      continue;
+    }
+    envp[used] = shell_environment_entry("", environ[i]);
+    if (!envp[used++]) {
+      shell_environment_destroy(envp);
+      return nullptr;
+    }
+  }
+  for (size_t i = 0; i < extra; i++) {
+    if (additions[i].name && getenv(additions[i].name)) {
+      continue;
+    }
+    envp[used] =
+        shell_environment_entry(additions[i].prefix, additions[i].value);
+    if (!envp[used++]) {
+      shell_environment_destroy(envp);
+      return nullptr;
+    }
+  }
+  return envp;
+}
+
 PtyManager *pty_manager_init(size_t rows, size_t cols, const char *shell_path,
                              const char *term_env) {
   log_trace("Initializing PTY manager");
@@ -414,11 +505,18 @@ PtyManager *pty_manager_init(size_t rows, size_t cols, const char *shell_path,
     return nullptr;
   }
 
+  char **envp = shell_environment_init(shell, term);
+  if (!envp) {
+    pty_manager_free(pty);
+    return nullptr;
+  }
+
   /* Fork child process */
   pty->child_pid = fork();
 
   if (pty->child_pid < 0) {
     log_warn("Fork failed");
+    shell_environment_destroy(envp);
     pty_manager_free(pty);
     return nullptr;
   }
@@ -488,88 +586,10 @@ PtyManager *pty_manager_init(size_t rows, size_t cols, const char *shell_path,
 #endif
     char *const argv[] = {(char *)argv0, nullptr};
 
-    /* Get current locale or use UTF-8 default */
-    const char *lang = getenv("LANG");
-    if (!lang || strstr(lang, "UTF-8") == nullptr) {
-      lang = "en_US.UTF-8"; /* Default to UTF-8 */
-    }
-
-    char lang_buf[128];
-    char lc_all_buf[128];
-    char lc_ctype_buf[128];
-    char path_buf[1024];
-    char home_buf[256];
-    char user_buf[128];
-    char shell_buf[256];
-    char term_buf[128];
-
-    if (snprintf(lang_buf, sizeof(lang_buf), "LANG=%s", lang) < 0 ||
-        snprintf(lc_all_buf, sizeof(lc_all_buf), "LC_ALL=%s", lang) < 0 ||
-        snprintf(lc_ctype_buf, sizeof(lc_ctype_buf), "LC_CTYPE=%s", lang) < 0 ||
-        snprintf(term_buf, sizeof(term_buf), "TERM=%s", term) < 0) {
-      _exit(1);
-    }
-
-    /* Get important environment variables from parent */
-    const char *path = getenv("PATH");
-    const char *home = getenv("HOME");
-    const char *user = getenv("USER");
-    const char *shell_env = getenv("SHELL");
-
 #ifdef MITR_PLATFORM_MACOS
-    /* Use the real HOME only. The "/tmp" fallback below is for the
-     * environment block, not a directory to enter. */
-    macos_chdir_home_if_launchd_root(home);
+    /* Only the real HOME may select the launch directory. */
+    macos_chdir_home_if_launchd_root(getenv("HOME"));
 #endif
-
-    /* Set defaults if not found */
-    if (!path)
-      path = "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin";
-    if (!home)
-      home = "/tmp";
-    if (!user)
-      user = "user";
-    if (!shell_env)
-      shell_env = shell;
-
-    if (snprintf(path_buf, sizeof(path_buf), "PATH=%s", path) < 0 ||
-        snprintf(home_buf, sizeof(home_buf), "HOME=%s", home) < 0 ||
-        snprintf(user_buf, sizeof(user_buf), "USER=%s", user) < 0 ||
-        snprintf(shell_buf, sizeof(shell_buf), "SHELL=%s", shell_env) < 0) {
-      _exit(1);
-    }
-
-    char ssh_buf[512];
-    char display_buf[256];
-    const char *ssh_auth = getenv("SSH_AUTH_SOCK");
-    const char *display = getenv("DISPLAY");
-    bool have_ssh =
-        ssh_auth && ssh_auth[0] &&
-        snprintf(ssh_buf, sizeof(ssh_buf), "SSH_AUTH_SOCK=%s", ssh_auth) > 0;
-    bool have_display =
-        display && display[0] &&
-        snprintf(display_buf, sizeof(display_buf), "DISPLAY=%s", display) > 0;
-
-    /* Whitelist only: TERM, locale, PATH, HOME, USER, SHELL, plus
-     * SSH_AUTH_SOCK / DISPLAY when present so ssh-agent and X11 forwarding
-     * keep working. Other parent env is not inherited. */
-    char *envp[16];
-    size_t ei = 0;
-    envp[ei++] = term_buf;
-    envp[ei++] = "COLORTERM=truecolor";
-    envp[ei++] = "PROMPT_EOL_MARK=";
-    envp[ei++] = path_buf;
-    envp[ei++] = home_buf;
-    envp[ei++] = user_buf;
-    envp[ei++] = shell_buf;
-    envp[ei++] = lang_buf;
-    envp[ei++] = lc_all_buf;
-    envp[ei++] = lc_ctype_buf;
-    if (have_ssh)
-      envp[ei++] = ssh_buf;
-    if (have_display)
-      envp[ei++] = display_buf;
-    envp[ei] = nullptr;
 
     execve(shell, argv, envp);
 
@@ -580,6 +600,7 @@ PtyManager *pty_manager_init(size_t rows, size_t cols, const char *shell_path,
   }
 
   /* Parent process */
+  shell_environment_destroy(envp);
   pty->initialized = true;
 
   log_debug("PTY manager initialized: master_fd=%d, child_pid=%d",
